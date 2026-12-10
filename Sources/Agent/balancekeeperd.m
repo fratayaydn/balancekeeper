@@ -35,6 +35,7 @@ static AudioDeviceID gDevice = kAudioObjectUnknown;
 static dispatch_queue_t gQueue;
 static AudioObjectPropertyListenerBlock gDeviceListener;
 static dispatch_source_t gBundleWatch;
+static BOOL gBundleMoving;  // appMoved is waiting for the old path; ignore further bundle events
 static char gExecutable[PATH_MAX];  // our path inside BalanceKeeper.app, to see if a new copy replaced it
 
 static AudioObjectPropertyAddress addr(AudioObjectPropertySelector sel, AudioObjectPropertyScope scope, AudioObjectPropertyElement el) {
@@ -240,17 +241,8 @@ static AppMoveAction appMoveAction(BOOL oldPathRestored, NSString *currentBundle
 
 // An update puts a new copy at the same path within moments: exit with an error so launchd starts the new agent.
 // Keep running after an ordinary move. If the app is gone or in the Trash, remove the login item and exit for good.
-static void appMoved(int fd) {
-    DIAG(@"app bundle moved");
-    BOOL restored = NO;
-    for (int i = 0; i < 10; i++) {
-        sleep(1);
-        struct stat st;
-        if (stat(gExecutable, &st) == 0) {
-            restored = YES;
-            break;
-        }
-    }
+static void appMoveFinished(int fd, BOOL restored) {
+    gBundleMoving = NO;
     char path[PATH_MAX];
     struct stat st;
     NSString *currentBundlePath = nil;
@@ -273,6 +265,26 @@ static void appMoved(int fd) {
     DIAG(@"BalanceKeeper.app was removed, exiting");
     unregisterLoginItem();  // launchd may stop us right here
     exit(0);
+}
+
+// Wait for the old path off the main queue, so the balance listeners keep running meanwhile.
+static void appMoved(int fd) {
+    if (gBundleMoving) return;
+    gBundleMoving = YES;
+    DIAG(@"app bundle moved");
+    NSString *executable = @(gExecutable);
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        BOOL restored = NO;
+        for (int i = 0; i < 10; i++) {
+            sleep(1);
+            struct stat st;
+            if (stat(executable.fileSystemRepresentation, &st) == 0) {
+                restored = YES;
+                break;
+            }
+        }
+        dispatch_async(dispatch_get_main_queue(), ^{ appMoveFinished(fd, restored); });
+    });
 }
 
 // Watch the app bundle through the kernel's event queue: no polling, no wakeups until it moves.
